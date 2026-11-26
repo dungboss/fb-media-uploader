@@ -1,45 +1,35 @@
-# Hướng Dẫn Deploy Lên VPS
+# Hướng Dẫn Deploy Lên VPS (Docker + Komodo)
 
-> **Đã chạy thật.** Bản này là ghi chép của một lần deploy thành công lên
-> Ubuntu 22.04 (2 core / 1.9GB RAM / 16GB đĩa) ngày 2026-07-17, kết thúc bằng
-> HTTPS hợp lệ + Basic Auth trả 401 + NAS gọi được. Ba chỗ trong bản nháp
-> trước **sai**, đã sửa: Redis của Ubuntu quá cũ cho BullMQ, systemd không cần
-> `EnvironmentFile`, và không có tên miền vẫn lấy được chứng chỉ thật.
+App gồm **3 container** trong một file [`compose.yaml`](../compose.yaml):
 
-## Vì sao VPS, không phải Render
-
-App này là **3 tiến trình**: web (Next.js), worker (upload lên Meta), Redis
-(token + hàng đợi). Render tính tiền **theo từng service** → 3 hoá đơn. VPS
-tính tiền **theo cái máy** → cả 3 chạy chung, worker không tốn thêm đồng nào.
-
-Khảo giá 2026-07-17 (xem `plans/reports/researcher-260717-0012-cheapest-hosting.md`):
-
-| Phương án | $/tháng @ 1GB upload | Cảnh báo |
+| Service | Việc | Ghi chú |
 |---|---|---|
-| Chạy local | **$0** | Máy phải bật lúc upload |
-| Oracle Cloud Always Free | **$0** | 2 OCPU/12GB, 10TB egress; thường hết chỗ, xin máy khó |
-| Contabo VPS (Singapore) | **~$6** | Băng thông không giới hạn; **khoá 24 tháng**, giá gia hạn KHÔNG công bố |
-| Vultr / DigitalOcean | $10–12 | Minh bạch, nhưng không có region Singapore |
-| Render (3 service) | $24,50 | Gấp 4 lần VPS rẻ nhất |
+| `web` | Next.js dashboard + API | Chỉ enqueue job. Publish `127.0.0.1:3000` |
+| `worker` | Upload ảnh lên Meta | **Đúng 1 replica.** Cùng image với `web`, khác lệnh |
+| `redis` | Token mã hoá + hàng đợi | `redis:7-alpine`, `noeviction`, `appendonly`. **Không publish port** |
 
-**Băng thông là chi phí ẩn.** App tải ảnh từ NAS xuống rồi đẩy lên Facebook.
-Batch 10.000 ảnh ≈ 50GB egress. Trên VPS gần như miễn phí; trên PaaS thì tính
-tiền (Render ước tính ~$54/tháng ở mức đó — **con số này chưa xác minh được**,
-giá egress vượt mức không có nguồn chính thức).
+Hai volume: `redis-data` (token + queue — thứ duy nhất không tạo lại được) và
+`uploads` (ảnh tạm của chế độ "Chọn folder từ máy", `web` ghi, `worker` đọc).
 
-**Rẻ nhất vẫn là không deploy.** Nếu bạn không cần truy cập khi máy tắt, chạy
-local là $0 và không phải vá OS, không phải lo backup.
+Komodo deploy file này dưới dạng **Stack** lấy từ Git repo: push code → Komodo
+pull → `docker compose up -d` (build lại image) → xong.
+
+> Đã kiểm chứng local 2026-11-26: image build OK (~785MB), web healthy, không
+> auth trả `401`, có auth trả `200`, worker nghe queue, Redis `noeviction`,
+> worker dừng graceful khi nhận SIGTERM. **Chưa chạy thật trên Komodo** — nếu
+> giao diện Komodo của bạn khác mô tả dưới đây, tên field có thể lệch.
 
 ---
 
 ## 1. Chuẩn bị
 
-**Máy:** 2GB RAM là sàn, và ở sàn thì phải hạ `UPLOAD_WORKER_CONCURRENCY`.
-Worker đọc nguyên tấm ảnh vào RAM để POST multipart, nên RAM cao điểm ≈
-`UPLOAD_MAX_FILE_BYTES` × concurrency, cộng Next.js và Redis. Mặc định
-(100MB × 4 = 400MB) quá tay cho máy 1.9GB — bản deploy thật đặt **concurrency=2**.
+**Máy:** 2GB RAM là sàn. Worker đọc nguyên ảnh vào RAM để POST multipart, nên
+RAM cao điểm ≈ `UPLOAD_MAX_FILE_BYTES` × `UPLOAD_WORKER_CONCURRENCY`, cộng
+Next.js và Redis. Máy ~2GB → đặt `UPLOAD_WORKER_CONCURRENCY=2`.
 
-**Đĩa:** `npm ci` + build ăn ~1GB. Cần ít nhất 3GB trống.
+**Đĩa:** image ~785MB, lúc build cần thêm ~1GB (node_modules đầy đủ + cache).
+**Cần ít nhất 3GB trống.** VPS đang chạy bản systemd cũ đã từng ở mức 94% đầy
+— dọn trước (xem mục 6), nếu không build sẽ chết giữa chừng vì hết đĩa.
 
 **Sinh 2 khoá, lưu vào password manager:**
 
@@ -48,155 +38,110 @@ openssl rand -base64 32   # TOKEN_ENCRYPTION_KEY — sinh 1 lần, KHÔNG BAO GI
 openssl rand -base64 24   # BASIC_AUTH_PASSWORD
 ```
 
-> `TOKEN_ENCRYPTION_KEY` đổi là **mọi token đã lưu thành rác không giải mã
-> được**, không có đường khôi phục. Web và worker phải dùng **cùng một giá trị**.
+> `TOKEN_ENCRYPTION_KEY` đổi là **mọi token đã lưu thành rác**, không có đường
+> khôi phục. Đang chuyển từ bản systemd thì **dùng lại đúng giá trị cũ** trong
+> `/opt/fbmedia/app/.env`.
 
----
+**Komodo:** Komodo Core chạy ở đâu đó, và VPS đã cài **Periphery** + Docker,
+đã được thêm vào Komodo dưới dạng Server. Repo private thì thêm GitHub account
+(token có quyền đọc repo) trong Komodo → Settings → Git Accounts.
 
-## 2. Cài đặt (Ubuntu 22.04)
-
-### Siết bảo mật TRƯỚC
-
-Máy có IP public thì làm hai việc này trước khi đặt mật khẩu NAS lên đó:
+### Siết bảo mật VPS (nếu chưa làm)
 
 ```bash
-# Firewall — mở 22 TRƯỚC khi bật, nếu không là tự khoá mình ra ngoài
 sudo apt-get install -y ufw
 sudo ufw allow 22/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp
 sudo ufw --force enable
-
-# Chỉ cho đăng nhập bằng key (đẩy key lên trước: ssh-copy-id root@<ip>)
-sudo tee /etc/ssh/sshd_config.d/zz-hardening.conf <<'EOF'
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PermitRootLogin prohibit-password
-EOF
-sudo sshd -t && sudo systemctl reload ssh
 ```
 
-Kiểm tra key còn vào được **trước khi đóng phiên đang mở**.
+Chỉ mở 22/80/443. Cổng Periphery (mặc định `8120`) chỉ mở cho IP của Komodo
+Core: `sudo ufw allow from <ip-komodo-core> to any port 8120 proto tcp`.
 
-### Node + Redis
-
-```bash
-curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-sudo apt-get install -y nodejs git
-```
-
-> **Đừng dùng `apt-get install redis-server` của Ubuntu.** Ubuntu 22.04 mang
-> Redis **6.0.16**, còn BullMQ yêu cầu **"Redis `6.2.0` or newer"**
-> (docs.bullmq.io). Cài bản của Ubuntu thì app dựng lên vẫn chạy rồi hỏng lúc
-> chạy thật với lỗi khó lần. Dùng repo chính thức của Redis:
-
-```bash
-curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" \
-  | sudo tee /etc/apt/sources.list.d/redis.list
-sudo apt-get update && sudo apt-get install -y redis
-redis-server --version   # phải >= 6.2
-```
-
-### Redis — ba thiết lập bắt buộc
-
-Thêm vào cuối `/etc/redis/redis.conf` (cuối file thắng mọi giá trị phía trên):
-
-```
-bind 127.0.0.1 -::1         # KHÔNG mở ra ngoài — Redis này giữ token Facebook
-protected-mode yes
-maxmemory-policy noeviction # KHÔNG dùng allkeys-lru
-appendonly yes              # token phải sống sót qua restart
-```
-
-Đây là **kho token + hàng đợi**, không phải cache: `allkeys-lru` sẽ **âm thầm
-xoá** token và job đang chờ khi chạm `maxmemory`.
-
-```bash
-sudo systemctl restart redis-server
-redis-cli CONFIG GET maxmemory-policy   # đọc từ Redis đang chạy, không phải từ file
-redis-cli CONFIG GET appendonly
-ss -tlnp | grep 6379                    # phải chỉ thấy 127.0.0.1 và ::1
-```
-
-### Code
-
-```bash
-sudo adduser --system --group --home /opt/fbmedia fbmedia
-sudo -u fbmedia git clone --depth 1 https://github.com/dungboss/fb-media-uploader.git /opt/fbmedia/app
-cd /opt/fbmedia/app && sudo -u fbmedia npm ci
-```
-
-### .env
-
-```bash
-sudo -u fbmedia cp .env.example /opt/fbmedia/app/.env
-sudo -u fbmedia nano /opt/fbmedia/app/.env
-```
-
-Phải điền: `TOKEN_ENCRYPTION_KEY`, `BASIC_AUTH_PASSWORD`, `WEBDAV_USERNAME`,
-`WEBDAV_PASSWORD`. Thêm `NODE_ENV=production`.
-
-> **Đừng đặt `UPLOAD_WORKER_RATE_LIMIT_MAX=1`.** Đó là mặc định cũ từ thời app
-> còn giãn 15s mỗi ảnh; giá trị `1` bóp tốc độ xuống 1 ảnh/giây (3600/giờ) —
-> âm thầm, không lỗi, không cảnh báo. `.env.example` để `10000` là cố ý.
-
-```bash
-sudo -u fbmedia npm run build
-```
+> **Docker bỏ qua ufw** với port publish ra `0.0.0.0`. Đó là lý do
+> `compose.yaml` bind `web` vào `127.0.0.1` và Redis không publish gì cả —
+> đừng đổi `WEB_BIND=0.0.0.0` khi chưa hiểu hệ quả: cổng 3000 sẽ lộ ra Internet
+> bằng HTTP thường dù ufw nói "đã chặn".
 
 ---
 
-## 3. Hai tiến trình = hai systemd unit
+## 2. Tạo Stack trong Komodo
 
-**Không dùng `EnvironmentFile`.** Next tự nạp `.env` lúc chạy và worker dùng
-`tsx --env-file-if-exists=.env`, nên app tự lo — giống hệt môi trường dev, và
-tránh chuyện systemd parse `.env` khác dotenv (dấu `#`, khoảng trắng, quote
-trong mật khẩu NAS). Chỉ `NODE_ENV` cần đặt tường minh, vì `proxy.ts` fail-closed
-dựa vào nó.
+**Stacks → New Stack**, đặt tên `fb-media-uploader`, rồi cấu hình:
 
-`/etc/systemd/system/fbmedia-web.service`:
+| Field | Giá trị |
+|---|---|
+| Server | VPS của bạn |
+| Source / Mode | Git Repo |
+| Git Provider / Account | `github.com` / account đã thêm (repo private) |
+| Repo | `dungboss/fb-media-uploader` |
+| Branch | `main` |
+| File Paths | `compose.yaml` (mặc định đã đúng) |
+| Env File Path | `.env` (mặc định) |
 
-```ini
-[Unit]
-Description=fb-media-uploader web (Next.js)
-After=network.target redis-server.service
-Requires=redis-server.service
+**Environment** — dán vào ô Environment. Komodo ghi nội dung này thành file
+`.env` cạnh `compose.yaml`; compose nạp nó vào cả `web` và `worker`:
 
-[Service]
-User=fbmedia
-Group=fbmedia
-WorkingDirectory=/opt/fbmedia/app
-Environment=NODE_ENV=production
-ExecStart=/usr/bin/npm start
-Restart=always
-RestartSec=5
+```env
+TOKEN_ENCRYPTION_KEY=<giá trị đã sinh / giá trị cũ>
+BASIC_AUTH_USER=admin
+BASIC_AUTH_PASSWORD=<giá trị đã sinh>
 
-[Install]
-WantedBy=multi-user.target
+WEBDAV_BASE_URL=https://nas-api.batmedia.info/
+WEBDAV_USERNAME=<nas user>
+WEBDAV_PASSWORD=<nas password>
+
+UPLOAD_WORKER_CONCURRENCY=2
 ```
 
-`/etc/systemd/system/fbmedia-worker.service`: giống hệt, chỉ đổi
-`Description` và `ExecStart=/usr/bin/npm run worker:media`.
+Có thể dùng Komodo **Variables/Secrets** (`[[TOKEN_ENCRYPTION_KEY]]`) thay vì
+dán thẳng, để giá trị không hiện trong UI của Stack.
 
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now fbmedia-web fbmedia-worker
-sudo journalctl -u fbmedia-worker -f    # phải thấy: listening queue=media-upload concurrency=4
+Không cần đặt:
+- `REDIS_URL` — compose ép thành `redis://redis:6379`, ghi gì cũng bị đè.
+- `NODE_ENV` — compose ép `production` (để `proxy.ts` fail-closed).
+- Các biến `UPLOAD_*` khác — mặc định trong code đã đúng (xem `.env.example`).
+
+> **Đừng đặt `UPLOAD_WORKER_RATE_LIMIT_MAX=1`.** Giá trị đó âm thầm bóp còn
+> 1 ảnh/giây. Không đặt thì mặc định `10000` = không giới hạn (đúng ý).
+
+Tuỳ chọn, cũng trong ô Environment:
+- `WEB_PORT=3000` — cổng trên host (mặc định 3000).
+- `WEB_BIND=127.0.0.1` — giữ nguyên trừ khi reverse proxy nằm ở máy khác.
+
+**Deploy.** Lần đầu build mất vài phút. Xem log từng service trong tab của
+Stack; worker phải in:
+
+```
+[media-upload-worker] listening queue=media-upload concurrency=2
 ```
 
-**Chạy đúng MỘT tiến trình worker.** Usage store (đọc header
+### Tự deploy khi push
+
+Trong Stack bật webhook (Komodo hiện URL webhook + secret), thêm vào GitHub →
+repo Settings → Webhooks, content type `application/json`. Push lên `main` là
+Komodo tự pull + deploy.
+
+`compose.yaml` có `pull_policy: build`, nên **mỗi lần deploy đều build lại
+image từ code mới**. Không có dòng đó thì `up` dùng lại image cũ và app vẫn
+chạy code cũ mà không báo gì.
+
+### Đừng scale worker
+
+**Chạy đúng một container `worker`.** Usage store (header
 `X-Business-Use-Case-Usage`) và cache batch nằm **in-memory trong tiến trình
-worker** — không có điều phối liên-tiến-trình. Hai worker song song sẽ âm thầm
-nhân đôi tốc độ gọi Meta cho cùng một ad account. Đừng thêm `fbmedia-worker@2`.
+worker**. Hai worker sẽ âm thầm nhân đôi tốc độ gọi Meta cho cùng một ad
+account. Không dùng `--scale worker=2`, không thêm `deploy.replicas`.
 
 ---
 
-## 4. HTTPS
+## 3. HTTPS
 
-**TLS là bắt buộc, không phải tuỳ chọn.** Bảo vệ duy nhất của app là HTTP Basic
-Auth, mà Basic Auth qua HTTP thường gửi mật khẩu **dạng chữ thường** qua mạng.
+**TLS là bắt buộc.** Bảo vệ duy nhất của app là HTTP Basic Auth; qua HTTP
+thường mật khẩu đi dạng chữ thường.
 
-Không có tên miền vẫn lấy được chứng chỉ Let's Encrypt thật: `nip.io` phân giải
-`<ip>.nip.io` về chính IP đó.
+`web` nghe `127.0.0.1:3000` trên host, nên Caddy cài trên host (như bản
+systemd) vẫn dùng nguyên được. Không có tên miền thì `nip.io` vẫn cho chứng chỉ
+Let's Encrypt thật.
 
 ```bash
 sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https
@@ -218,71 +163,156 @@ sudo systemctl restart caddy
 journalctl -u caddy -n 20 --no-pager | grep -i certificate   # "certificate obtained successfully"
 ```
 
-Có tên miền riêng thì trỏ A record về IP rồi thay dòng đầu — Caddy tự xin
-chứng chỉ mới, không cần làm gì thêm.
-
-Firewall chỉ mở 22/80/443. Cổng **3000 và 6379 không được** ra Internet — Caddy
-nói chuyện với app qua `localhost`.
+Đã có reverse proxy dạng container (Traefik, nginx-proxy…) thì cho `web` vào
+network của proxy đó thay vì publish port — cần sửa `compose.yaml`.
 
 ---
 
-## 5. Kiểm tra sau deploy — đừng bỏ bước này
+## 4. Kiểm tra sau deploy — đừng bỏ bước này
 
 ```bash
 curl -o /dev/null -w "%{http_code}\n" https://<host>/api/webdav/entries
 ```
 
-**Phải ra `401`.** Nếu ra `200` thì **NAS công ty đang phơi ra Internet cho bất
-kỳ ai có URL** — dừng ngay, kiểm tra `BASIC_AUTH_PASSWORD`.
+**Phải ra `401`.** Ra `200` = **NAS công ty đang phơi ra Internet** — dừng
+Stack ngay, kiểm tra `BASIC_AUTH_PASSWORD`.
 
-Nếu ra `503`: `proxy.ts` fail-closed vì `NODE_ENV=production` mà thiếu
-`BASIC_AUTH_PASSWORD`. Đó là **cố ý** — thiếu mật khẩu là sự cố, không phải cửa mở.
+Ra `503` (và container `web` báo unhealthy): thiếu `BASIC_AUTH_PASSWORD`.
+`proxy.ts` cố ý từ chối phục vụ thay vì mở cửa.
 
-Đăng nhập bằng `admin` + `BASIC_AUTH_PASSWORD`, rồi **nhập lại token Facebook**
-(không có migration từ Redis local).
-
----
-
-## 6. Backup — thứ duy nhất không thể tạo lại
-
-Mất Redis là mất token; mất `TOKEN_ENCRYPTION_KEY` là token còn cũng vô dụng.
-**Cần cả hai mới khôi phục được.**
+Kiểm tra Redis và volume:
 
 ```bash
-# Redis AOF/RDB
-sudo tar czf /root/redis-$(date +%F).tgz /var/lib/redis
+docker ps --format '{{.Names}}\t{{.Status}}\t{{.Ports}}'   # redis KHÔNG có 0.0.0.0:6379
+docker exec fb-media-uploader-redis-1 redis-cli CONFIG GET maxmemory-policy   # noeviction
 ```
 
-`TOKEN_ENCRYPTION_KEY` cất ở password manager, **không** cất chung chỗ với backup Redis.
+(Tên container theo dạng `<tên-stack>-<service>-1`.)
+
+Đăng nhập `admin` + `BASIC_AUTH_PASSWORD`, thêm token Facebook (hoặc chuyển
+token cũ — mục 5).
 
 ---
 
-## 7. Bảo mật — app này có gì và không có gì
+## 5. Chuyển từ bản systemd cũ
 
-**Có:** Basic Auth chặn toàn bộ app (`proxy.ts`, không matcher); token + app
-secret mã hoá AES-256-GCM khi lưu; Redis chỉ nghe localhost; worker không phục
-vụ HTTP.
+VPS đang chạy `fbmedia-web` + `fbmedia-worker` (systemd) và Redis của host.
+`web` mới cũng cần cổng 3000, nên phải dừng bản cũ trước khi deploy Stack.
 
-**Không có:** chống brute-force, audit log, phân quyền, multi-user (một mật khẩu
-dùng chung — ai biết là có toàn quyền).
+```bash
+# 1. Chờ hàng đợi rỗng (job đang chờ trong Redis cũ sẽ KHÔNG được chuyển sang)
+redis-cli LLEN bull:media-upload:wait   # phải ra 0
+redis-cli ZCARD bull:media-upload:delayed   # job đang chờ retry/429 — cũng phải 0
+
+# 2. Dừng bản cũ
+sudo systemctl disable --now fbmedia-web fbmedia-worker
+```
+
+**Token:** cách đơn giản nhất là **thêm lại token** trên dashboard mới (thường
+chỉ vài cái). Muốn mang token cũ sang thì phải dùng **đúng
+`TOKEN_ENCRYPTION_KEY` cũ**, rồi chép snapshot Redis vào volume mới *trước
+lần start đầu tiên của container redis*:
+
+```bash
+redis-cli SAVE                                        # ghi /var/lib/redis/dump.rdb
+# Deploy Stack 1 lần cho Komodo tạo volume, rồi dừng riêng redis:
+docker stop fb-media-uploader-redis-1
+VOL=$(docker volume ls -q | grep redis-data)          # vd fb-media-uploader_redis-data
+docker run --rm -v "$VOL":/data -v /var/lib/redis:/old alpine \
+  sh -c 'rm -rf /data/appendonlydir /data/dump.rdb && cp /old/dump.rdb /data/ && chown 999:1000 /data/dump.rdb'
+docker start fb-media-uploader-redis-1
+```
+
+Xoá `appendonlydir` là bắt buộc: khi có AOF, Redis bỏ qua `dump.rdb`. Mở
+dashboard xem token cũ đã hiện chưa. *(Quy trình này chưa chạy thật — nếu
+token không hiện, cứ thêm lại.)*
+
+**Dọn bản cũ** sau khi bản Docker chạy ổn (cũng là cách lấy lại đĩa):
+
+```bash
+sudo rm /etc/systemd/system/fbmedia-{web,worker}.service && sudo systemctl daemon-reload
+sudo rm -rf /opt/fbmedia/app/node_modules /opt/fbmedia/app/.next
+sudo systemctl disable --now redis-server   # chỉ khi không còn gì khác dùng Redis host
+```
+
+Giữ Caddy — nó vẫn proxy về `localhost:3000`.
+
+---
+
+## 6. Bảo trì
+
+**Dọn đĩa** — mỗi lần deploy để lại image cũ và build cache:
+
+```bash
+docker image prune -f
+docker builder prune -f --filter until=72h
+df -h /
+```
+
+**Cập nhật code:** push lên `main` (có webhook) hoặc bấm **Deploy** trong Stack.
+Không cần SSH.
+
+**Đổi biến môi trường:** sửa ô Environment trong Komodo rồi Deploy lại.
+
+---
+
+## 7. Backup — thứ duy nhất không thể tạo lại
+
+Mất volume `redis-data` là mất token; mất `TOKEN_ENCRYPTION_KEY` là token còn
+cũng vô dụng. **Cần cả hai mới khôi phục được.**
+
+```bash
+docker exec fb-media-uploader-redis-1 redis-cli SAVE
+VOL=$(docker volume ls -q | grep redis-data)
+docker run --rm -v "$VOL":/data -v /root:/backup alpine \
+  tar czf /backup/redis-$(date +%F).tgz -C /data .
+```
+
+`TOKEN_ENCRYPTION_KEY` cất ở password manager, **không** cất chung chỗ với
+backup Redis.
+
+> **`docker compose down -v` / "Destroy" kèm xoá volume trong Komodo = xoá
+> token.** Chỉ dùng Stop/Restart/Deploy.
+
+---
+
+## 8. Bảo mật — app này có gì và không có gì
+
+**Có:** Basic Auth chặn toàn bộ app (`proxy.ts`, fail-closed ở production);
+token + app secret mã hoá AES-256-GCM; Redis không có port nào trên host;
+`web` chỉ bind loopback; container chạy user `node` (không phải root); secrets
+không nằm trong image (`.dockerignore` loại `.env*`).
+
+**Không có:** chống brute-force, audit log, phân quyền, multi-user.
 
 → Đủ để "không phơi NAS ra Internet", **không đủ** cho "enterprise auth".
 
 ---
 
-## 8. Cập nhật code
+## Chạy stack Docker trên máy local
 
 ```bash
-cd /opt/fbmedia/app
-sudo -u fbmedia git pull && sudo -u fbmedia npm ci && sudo -u fbmedia npm run build
-sudo systemctl restart fbmedia-web fbmedia-worker
+cp .env.example .env    # điền TOKEN_ENCRYPTION_KEY, BASIC_AUTH_PASSWORD, WEBDAV_*
+docker compose up -d --build
+open http://localhost:3000
 ```
+
+Redis trong compose không publish port nên **không đụng** Redis của DBngin
+trên `:6379`, nhưng nó là một kho token **riêng** — token đã thêm ở chế độ
+`npm run dev:all` sẽ không hiện ở đây. Phát triển hằng ngày vẫn dùng
+`npm run dev:all`.
 
 ---
 
+## Vì sao VPS, không phải PaaS
+
+3 tiến trình (web, worker, Redis): PaaS như Render tính tiền theo service → 3
+hoá đơn (~$24,50/tháng); VPS tính theo máy (~$6). Băng thông là chi phí ẩn —
+batch 10.000 ảnh ≈ 50GB egress. Khảo giá đầy đủ:
+`plans/reports/researcher-260717-0012-cheapest-hosting.md`.
+
 ## Xem thêm
 
+- [`compose.yaml`](../compose.yaml), [`Dockerfile`](../Dockerfile)
 - `proxy.ts` — logic Basic Auth fail-closed
 - `.env.example` — mô tả mọi biến môi trường
-- `README.md` — mục "Access tier & throughput": vì sao không có giới hạn tốc độ cố định
-- `plans/reports/researcher-260717-0012-cheapest-hosting.md` — khảo giá đầy đủ, kèm các con số chưa xác minh

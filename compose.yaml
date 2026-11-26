@@ -1,0 +1,78 @@
+# Production stack: web + worker + redis. Komodo deploys this file as a Stack
+# (see docs/deployment-guide.md). Env vars come from Komodo's "Environment"
+# box, which Komodo writes to .env next to this file; locally, create .env.
+#
+# Redis publishes NO host port on purpose. A published 6379 once silently
+# shadowed a developer's local Redis (macOS lets two binds share the port) and
+# every stored token "vanished". Web and worker reach it as redis:6379 on the
+# compose network; nothing else needs to.
+
+x-app: &app
+  build: .
+  image: fb-media-uploader:latest
+  # Rebuild on every `up`. Without this, a redeploy after `git pull` reuses the
+  # existing local image and silently keeps running the old code. Also stops
+  # compose from ever trying to pull this name from Docker Hub.
+  pull_policy: build
+  restart: unless-stopped
+  init: true
+  env_file:
+    - path: .env
+      required: false
+  depends_on:
+    redis:
+      condition: service_healthy
+  volumes:
+    - uploads:/app/.data
+
+services:
+  web:
+    <<: *app
+    environment:
+      # Overrides any REDIS_URL in .env (which usually says localhost).
+      REDIS_URL: redis://redis:6379
+      NODE_ENV: production
+    ports:
+      # Loopback by default: Basic Auth is the only protection, so plain HTTP
+      # must not face the Internet. Put Caddy/Traefik/nginx in front for TLS.
+      # Set WEB_BIND=0.0.0.0 only if a proxy on another host needs it.
+      - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-3000}:3000"
+    healthcheck:
+      # Basic Auth answers 401 without credentials — that still proves the app
+      # is up. 503 (no BASIC_AUTH_PASSWORD in production) counts as unhealthy.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  worker:
+    <<: *app
+    # Exactly ONE worker. Meta usage tracking and the batch cache live in this
+    # process's memory; a second replica silently doubles the call rate per ad
+    # account. Never scale this service.
+    command: ["node_modules/.bin/tsx", "workers/media-upload-worker.ts"]
+    environment:
+      REDIS_URL: redis://redis:6379
+      NODE_ENV: production
+    # Let in-flight uploads finish (worker.close() on SIGTERM).
+    stop_grace_period: 2m
+
+  redis:
+    # BullMQ needs Redis >= 6.2.
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Token store + job queue, not a cache: noeviction so nothing is silently
+    # dropped; appendonly so tokens survive restarts.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  redis-data:
+  uploads:

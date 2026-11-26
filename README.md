@@ -5,6 +5,9 @@ Batch-upload images from a NAS folder into a Facebook Ads Media Library
 job per image, batch progress in the dashboard. **Images only:** `.jpg .jpeg
 .png .gif`.
 
+> **Deploy:** Docker Compose (`compose.yaml`) via Komodo — see
+> [docs/deployment-guide.md](docs/deployment-guide.md).
+
 ## Getting Started
 
 Three commands from a fresh clone, once Redis is running (see below):

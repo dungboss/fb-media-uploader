@@ -1,5 +1,17 @@
 # Project Changelog
 
+## 2026-11-26 — Docker + Komodo deployment
+
+- Added `Dockerfile` (one image for web + worker, non-root, no secrets baked
+  in), `.dockerignore`, and `compose.yaml` (web, single worker, Redis 7 with
+  `noeviction` + AOF, volumes `redis-data` and shared `uploads` for staged
+  local-folder files).
+- Redis publishes no host port, so the stack can't shadow a local DBngin Redis
+  (the reason the old `docker-compose.yml` was removed in `4507ea7`).
+- `web` binds `127.0.0.1` by default — Docker bypasses ufw for published ports.
+- `docs/deployment-guide.md` rewritten from systemd to Komodo Stack, incl.
+  migration from the systemd deploy.
+
 ## 2026-07-16 — Pivot: NAS CSV audiences → NAS images to Ads Media Library
 
 Replaced the entire Custom Audience product with folder-scale image upload

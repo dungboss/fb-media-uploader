@@ -1,0 +1,24 @@
+# Secrets never go into the image — Komodo / compose inject them at runtime.
+.env*
+!.env.example
+
+# Rebuilt inside the image
+node_modules
+.next
+*.tsbuildinfo
+next-env.d.ts
+
+# Runtime data belongs in a volume, not a layer
+.data
+
+# Not needed to build or run
+.git
+.claude
+.codegraph
+plans
+docs
+coverage
+*.md
+Dockerfile
+compose.yaml
+.dockerignore
